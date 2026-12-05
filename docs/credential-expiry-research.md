@@ -340,3 +340,69 @@ ALF           = 1798028528 → 2026-12-23 20:22:08   （有效期至）
 2. 长时间（>12 小时）无请求后首次访问是否回新的 `ALF`——用 `-Watch 1` 隔半天跑一次即可。
 3. 用户改密码 / 异地登录是否会立即作废 `SUB` 并重置 `ALF`（这类「非到期失效」需单独统计）。
 
+---
+
+## 11. 静默续期（2026-12-05）
+
+### 现象
+
+新版上线后仍然「一周左右掉一次」，日志给出的原因两种：
+
+- `API_REJECTED`：某个请求带当前 `SUB` 返回 `-100`；
+- `PROBE_FAILED`：启动探活两次 `login=false`。
+
+两者都早于 `ALF` 的 30 天，说明**服务端在这之前就作废了网页会话**，客户端拿不到任何续期信号。
+
+### 参考实现（D:\Project\One，反编译）能做到长期在线的原因
+
+它不依赖 Cookie 寿命，而是「拿 `gsid` 定期重铸 Cookie」：
+
+| 环节 | 证据 |
+|---|---|
+| 刷新节奏 | `defpackage/hje.java:45`：`System.currentTimeMillis() - UD%gsid_update_save > 21600000`（6 小时），或 `cookie.expire` 已过就强制刷新 |
+| 请求 | `hje.java:23-34` → `p6f.accountLogin`（`@POST("account/login")`，`defpackage/p6f.java:13`），`api.weibo.cn/2/` |
+| 参数 | `s = UniqueUtil.convert(uid)`、`gsid`、`uid`、`UniqueNative.getIValue()`（`hje.java:24-27`） |
+| 请求头 | `getuser=1`、`getoauth=0`、`getcookie=1`（`hje.java:29-31`） |
+| 响应 | `defpackage/t0f.java`：`{uid, gsid, sut, oauth2.0, expire, cookie}`，`cookie` 即新的整份 Cookie |
+| 签名实现 | `UniqueUtil.java:37` → `UniqueNative.convert(str)`；`UniqueNative.java:20` 静态块 `loadLibrary("SecShell")`，`convert` 是 `native` 方法 |
+
+APK 里确实带 `lib/arm64-v8a/libSecShell.so`（另有 `libjiagu.so` 加固、`libweibosdkcore.so`）。
+
+**不能移植**：
+
+1. `s` 由 native `libSecShell.so` 计算，算法与密钥不在 Java 层，反编译无法得到可移植实现；
+2. 该 `appkey`（`7501641714`，见 `defpackage/ti1.java:23`）属于那个应用，冒用等于伪造客户端身份；
+3. `check()/name()/key()` 之类 native 接口通常会校验包名/签名，换到 Matter 直接失败；
+4. 依赖未公开接口，服务端随时可作废，且一旦被判定异常，风险落在用户账号上。
+
+可以直接借用的两点（与是否需要 `appkey` 无关）：
+
+- **到期就刷**：`ALF` 剩余 ≤ 3 天时无条件续期，不等 3 天间隔（见 `isRenewalUrgent`）；
+- **不因一次 `-100` 登出**：收到失效信号时先强制续期一次，换到就继续用，换不到才置失效。
+
+### Matter 的选择：SSO 静默续期
+
+`passport.weibo.com/sso/signin` 在 passport 会话仍有效时会直接换发一份带新 `ALF` 的
+Cookie 并跳回 `m.weibo.cn` —— 登录页的「自动抓回」走的正是这条路。于是：
+
+| 环节 | 实现 |
+|---|---|
+| 触发 | `MatterNavGraph` 的 `ON_START`：`AuthRepository.renewSessionIfDue()`，成功后 3 天内不再触发 |
+| 执行 | `SessionRenewalCoordinator`（数据层等待）+ `SessionRenewalHost`（1dp 透明 WebView），超时 25s |
+| 校验 | 新 Cookie 必须通过 `/api/config`、`uid` 与当前会话一致、`ALF` 比旧的大 |
+| 写回 | `AuthPreferences.saveRenewedCredentials`：整体替换 `rawCookie` + `SUB`/`SUBP`，保留 uid 与资料 |
+| 触发（到期） | `ALF` 剩余 ≤ 3 天时无条件续期（`isRenewalUrgent`），对应参考实现的 `expire` 判断 |
+| 触发（失效） | `SessionExpiredBus` 收到 `-100` 时先 `renewSessionIfDue(force = true)`，成功则不置失效 |
+| 失败 | 6 小时内退避重试；**不改本地状态、不判失效** |
+| 会话切换 | `cancel()`（登出、换账号、导航销毁）立刻放行等待者 |
+
+`ALF` 必须真的变大才算成功（`isAlfExtended`）：SSO 把旧 Cookie 原样回吐时，
+如果误判成功，就会 3 天内不再尝试，等于把问题藏起来。
+
+### 仍未验证
+
+1. `SUB` 被服务端提前作废后，`SUBP`/passport 会话是否还活着 —— 决定续期成功率；
+   真机跑两周看 `CredentialAudit` 的 `renew_ok` / `renew_skipped(alf_not_extended)` 比例。
+2. WebView 与 API 请求的指纹（UA 已统一，IP 相同）是否会让 passport 直接要求重新登录。
+3. 续期与探活串行执行带来的启动延迟：最坏 25s（SSO 页面不返回时），需要观察是否影响首屏。
+

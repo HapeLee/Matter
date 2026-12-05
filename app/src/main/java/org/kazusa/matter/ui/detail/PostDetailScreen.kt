@@ -92,6 +92,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
@@ -109,10 +110,12 @@ import org.kazusa.matter.data.cache.UserAvatarCache
 import org.kazusa.matter.core.util.parseInteractionCount
 import org.kazusa.matter.data.model.WeiboCommentDto
 import org.kazusa.matter.data.model.WeiboStatusDto
+import org.kazusa.matter.data.model.pageCard
 import org.kazusa.matter.ui.components.composer.OnlineEmojiViewModel
 import org.kazusa.matter.ui.components.AuthorBadgeTag
 import org.kazusa.matter.ui.components.EmptyMessage
 import org.kazusa.matter.ui.components.StatusMediaGrid
+import org.kazusa.matter.ui.components.StatusPageCardView
 import org.kazusa.matter.ui.components.videoTitleFallback
 import org.kazusa.matter.data.repository.LikeState
 import org.kazusa.matter.data.repository.repostKeyOf
@@ -690,6 +693,8 @@ private fun PostDetailBody(
     val imageOwnerKey = remember(post.idStr, post.mid, post.id) {
         "detail_${post.getCardSharedKey()}"
     }
+    // 页内卡片（文章 / 投票 / 问答）的外链交给系统浏览器，与信息流卡片保持同一行为
+    val uriHandler = LocalUriHandler.current
     Column(modifier = modifier.fillMaxWidth()) {
         // 主微博作者与正文内容
         Column(
@@ -813,6 +818,16 @@ private fun PostDetailBody(
                     onVideoClick = onVideoClick
                 )
             }
+
+            // 页内卡片：头条文章 / 投票 / 问答。视频已并入上面的媒体宫格，不会重复
+            val pageCard = post.pageCard
+            if (pageCard != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                StatusPageCardView(
+                    card = pageCard,
+                    onOpenUrl = { url -> uriHandler.openUri(url) }
+                )
+            }
         }
 
         // 嵌套原微博：全宽背景变色沉浸呈现
@@ -908,6 +923,16 @@ private fun PostDetailBody(
                         videoTitleFallback = retweet.videoTitleFallback(),
                         onImageClick = onImageClick,
                         onVideoClick = onVideoClick
+                    )
+                }
+
+                // 原微博的页内卡片（文章 / 投票 / 问答）
+                val retweetPageCard = retweet.pageCard
+                if (retweetPageCard != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    StatusPageCardView(
+                        card = retweetPageCard,
+                        onOpenUrl = { url -> uriHandler.openUri(url) }
                     )
                 }
             }

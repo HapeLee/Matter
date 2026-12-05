@@ -7,8 +7,10 @@ import org.kazusa.matter.core.network.ApiResult
 import org.kazusa.matter.core.network.CredentialAudit
 import org.kazusa.matter.core.network.WeiboApiService
 import org.kazusa.matter.core.session.SessionExpiryReason
+import org.kazusa.matter.core.session.SessionRenewalCoordinator
 import org.kazusa.matter.core.session.WebSessionCookieStore
 import org.kazusa.matter.data.model.WeiboUserDto
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.firstOrNull
@@ -21,8 +23,16 @@ class AuthRepository(
     private val apiService: WeiboApiService,
     private val webCookieStore: WebSessionCookieStore,
     /** 探活首次被判失效后的复核间隔；测试注入 0，避免真实等待。 */
-    private val probeConfirmDelayMs: Long = PROBE_CONFIRM_DELAY_MS
+    private val probeConfirmDelayMs: Long = PROBE_CONFIRM_DELAY_MS,
+    /** 静默续期的跨层握手点；DI 注入同一个单例，默认值只用于测试构造。 */
+    private val renewalCoordinator: SessionRenewalCoordinator = SessionRenewalCoordinator(),
+    /** 两次静默续期的最小间隔。 */
+    private val renewalIntervalMs: Long = RENEWAL_INTERVAL_MS,
+    private val clock: () -> Long = { System.currentTimeMillis() }
 ) {
+
+    /** 同一时刻只跑一次续期；重复进入前台不该叠加多个 WebView。 */
+    private val renewalGuard = java.util.concurrent.atomic.AtomicBoolean(false)
 
     val sessionFlow: Flow<UserSession> = authPreferences.sessionFlow
     val isOnboardingCompletedFlow: Flow<Boolean> = authPreferences.isOnboardingCompletedFlow
@@ -191,6 +201,130 @@ class AuthRepository(
     }
 
     /**
+     * 静默续期：借用 WebView 里仍有效的 passport 会话，重新换一份带新 `ALF` 的 Cookie。
+     *
+     * 背景（docs/credential-expiry-research.md §10）：微博网页登录态 `ALF` 是 30 天硬过期，
+     * 且**不会**因为客户端发请求而顺延；实际使用中一周左右就会掉。参考实现（One）不依赖
+     * Cookie 寿命——它拿 `gsid` 每 6 小时换一次 Cookie。Matter 只有网页 Cookie，等价手段
+     * 就是隔几天重走一次 `passport.weibo.com/sso/signin`。
+     *
+     * 触发条件：距上次拿到全新凭据 ≥ [renewalIntervalMs]（或从未记录过）。
+     * 传 `force = true` 可跳过间隔判断（手动触发）。
+     *
+     * 安全约束：
+     * - 新 Cookie 必须能通过 `/api/config`，且解析出的 uid 与当前会话一致，否则丢弃；
+     * - 续期失败**不改变**任何本地状态，更不会判失效——它只是「这次没换成」。
+     *
+     * @return 是否真的换到了新凭据。
+     */
+    suspend fun renewSessionIfDue(force: Boolean = false): Boolean {
+        val current = authPreferences.sessionFlow.firstOrNull() ?: return false
+        if (!current.isLoggedIn || current.uid.isBlank() || current.uid == "guest") return false
+        val now = clock()
+        // 到期前兜底：服务端给的 ALF 只剩几天时，不管间隔到没到都换一次。
+        // 这一条对应参考实现里「cookie 的 expire 已过就立刻刷新」的判断，
+        // 防止间隔计时与实际有效期错位（例如手动导入的旧凭据）。
+        val expiringSoon = isRenewalUrgent(
+            daysRemaining = current.sessionDaysRemaining(now / 1000),
+            marginDays = RENEWAL_EXPIRY_MARGIN_DAYS
+        )
+        val due = force || expiringSoon || isRenewalDue(
+            lastRenewedAt = authPreferences.lastSessionRenewedAt(),
+            lastFailedAt = authPreferences.lastSessionRenewalFailedAt(),
+            now = now,
+            intervalMs = renewalIntervalMs,
+            retryIntervalMs = RENEWAL_RETRY_INTERVAL_MS
+        )
+        if (!due) return false
+        if (!renewalGuard.compareAndSet(false, true)) return false
+
+        val renewed = try {
+            performRenewal(current, now)
+        } finally {
+            renewalGuard.set(false)
+        }
+        if (!renewed) {
+            // 失败也记一笔：SSO 确实失效时，不该每次启动都再挂 25 秒的隐藏 WebView
+            authPreferences.markSessionRenewalFailed(clock())
+        }
+        return renewed
+    }
+
+    /** 续期主体；任何失败路径都只返回 false，不触碰本地会话。 */
+    private suspend fun performRenewal(current: UserSession, now: Long): Boolean {
+        try {
+            CredentialAudit.log("renew_start")
+            val pool = renewalCoordinator.awaitRenewal()
+            if (pool.isNullOrBlank()) {
+                // 超时或没有 WebView：常见于 SSO 会话本身也过期了
+                CredentialAudit.log("renew_skipped", "reason" to "no_cookie")
+                return false
+            }
+            val canonical = AuthCookieSanitizer.canonicalize(pool)
+            val cookies = parseCookie(canonical)
+            val sub = cookies["SUB"].orEmpty()
+            if (sub.isBlank()) {
+                CredentialAudit.log("renew_skipped", "reason" to "no_sub")
+                return false
+            }
+            // SSO 可能只是把同一份 Cookie 原样回吐（例如根本没走到换发）。ALF 没往后推
+            // 就说明这次续期是空转：既不能当成成功（否则 3 天内不再试），也不必当失败重试。
+            val renewedExpiry = cookies["ALF"]?.toLongOrNull()
+            if (!isAlfExtended(current.sessionExpiresAt, renewedExpiry)) {
+                CredentialAudit.log(
+                    "renew_skipped",
+                    "reason" to "alf_not_extended",
+                    "current" to current.sessionExpiresAt,
+                    "renewed" to renewedExpiry
+                )
+                return false
+            }
+            when (val verified = apiService.verifyConfig(canonical)) {
+                is ApiResult.Success -> {
+                    val configData = verified.data.data
+                    val verifiedUid = configData?.user?.id?.toString().orEmpty()
+                        .ifBlank { configData?.uid.orEmpty() }
+                    if (verifiedUid.isNotBlank() && verifiedUid != current.uid) {
+                        // 续期窗口里换了账号：绝不能把另一个账号的凭据写进当前会话
+                        CredentialAudit.log("renew_rejected", "reason" to "uid_mismatch")
+                        return false
+                    }
+                    val changed = authPreferences.saveRenewedCredentials(
+                        expectedUid = current.uid,
+                        sub = sub,
+                        subp = cookies["SUBP"].orEmpty(),
+                        rawCookie = canonical,
+                        renewedAt = now
+                    )
+                    if (!changed) {
+                        // 整串 Cookie 与本地完全一致：SSO 没有换发，这次等于空转
+                        CredentialAudit.log("renew_skipped", "reason" to "no_change")
+                        return false
+                    }
+                    CredentialAudit.log("renew_ok")
+                    return true
+                }
+
+                is ApiResult.Error -> {
+                    CredentialAudit.log(
+                        "renew_failed",
+                        "code" to verified.code,
+                        "message" to verified.message
+                    )
+                    return false
+                }
+
+                ApiResult.Loading -> return false
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            CredentialAudit.log("renew_failed", "reason" to e.javaClass.simpleName)
+            return false
+        }
+    }
+
+    /**
      * 会话探活：冷启动 / 回前台时用 /api/config 验证一次登录凭据。
      *
      * 三条保守规则，目的都是「宁可保持现状，也不要误判」：
@@ -243,6 +377,8 @@ class AuthRepository(
 
     suspend fun logout() {
         CredentialAudit.log("logout")
+        // 正在跑的续期必须立刻停：它写回的是刚被用户放弃的那份凭据
+        renewalCoordinator.cancel()
         authPreferences.clearSession()
         // 登录 WebView 的 Cookie 库里同样躺着 SUB/SUBP；不清掉的话下次进登录页
         // 会自动抓回旧凭据登回原账号。清理失败也不能阻断本地登出。
@@ -269,5 +405,58 @@ class AuthRepository(
     private companion object {
         /** 复核间隔：够短以免拖慢启动，够长以让风控 / 限流的瞬态窗口过去。 */
         const val PROBE_CONFIRM_DELAY_MS = 3_000L
+
+        /**
+         * 静默续期间隔。
+         *
+         * 取 3 天：微博网页会话实测「一周左右掉」，3 天一次能在掉之前换到新凭据；
+         * 又不会每次启动都开 WebView（续期要加载 passport 页面，约几秒）。
+         * 参考实现 One 是 6 小时一次，那是原生登录接口，成本比 WebView 低得多。
+         */
+        const val RENEWAL_INTERVAL_MS = 3L * 24 * 60 * 60 * 1000
+
+        /** 续期失败后的退避：6 小时内不再重试，避免每次切前台都挂一次 WebView。 */
+        const val RENEWAL_RETRY_INTERVAL_MS = 6L * 60 * 60 * 1000
+
+        /** `ALF` 剩余 ≤ 3 天时无条件续期（到期前兜底）。 */
+        const val RENEWAL_EXPIRY_MARGIN_DAYS = 3L
     }
+}
+
+/**
+ * 是否需要续期。
+ *
+ * - 从未成功续期过（老版本升级上来）也算需要，好让第一次启动就把旧凭据换掉；
+ * - 上次失败后先退避 [retryIntervalMs]：SSO 真的失效时不该每次启动都开 WebView；
+ * - 时间回拨一律视为「未到期」，避免系统时钟异常导致反复触发。
+ *
+ * 抽成顶层函数是为了单测能直接覆盖边界，不必构造整个仓库。
+ */
+/**
+ * 续期是否真的把有效期往后推了。
+ *
+ * 两边任一缺失（老会话没有 `ALF`、WebView 没拿到）都按「不阻塞」处理，
+ * 只有明确「新 `ALF` 不比旧的大」才判定空转。
+ */
+internal fun isAlfExtended(currentExpiry: Long?, renewedExpiry: Long?): Boolean =
+    currentExpiry == null || renewedExpiry == null || renewedExpiry > currentExpiry
+
+/**
+ * 是否已经接近硬过期：`ALF` 剩余天数 ≤ [marginDays]。
+ *
+ * 对应参考实现里「cookie 的 expire 一到就强制刷新」；`ALF` 缺失时返回 false，
+ * 交给间隔规则处理（缺 `ALF` 的老会话没有可靠时间轴，不能凭它反复触发）。
+ */
+internal fun isRenewalUrgent(daysRemaining: Long?, marginDays: Long): Boolean =
+    daysRemaining != null && daysRemaining <= marginDays
+
+internal fun isRenewalDue(
+    lastRenewedAt: Long?,
+    lastFailedAt: Long?,
+    now: Long,
+    intervalMs: Long,
+    retryIntervalMs: Long
+): Boolean {
+    if (lastFailedAt != null && now - lastFailedAt < retryIntervalMs) return false
+    return lastRenewedAt == null || now - lastRenewedAt >= intervalMs
 }

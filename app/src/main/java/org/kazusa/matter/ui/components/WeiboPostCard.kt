@@ -33,9 +33,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import org.kazusa.matter.core.util.parseInteractionCount
 import org.kazusa.matter.data.cache.UserAvatarCache
 import org.kazusa.matter.data.model.VideoStreamInfo
+import org.kazusa.matter.data.model.pageCard
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -211,6 +213,7 @@ private fun PostCardContent(
 ) {
     val morphState = LocalImageMorphState.current
     val sharedElementTarget = LocalSharedElementTarget.current
+    val uriHandler = LocalUriHandler.current
     Column(
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -346,6 +349,16 @@ private fun PostCardContent(
                     onVideoClick = onVideoClick
                 )
             }
+
+            // 页内卡片：头条文章 / 投票 / 问答。视频已并入上面的媒体宫格，不会重复
+            val pageCard = post.pageCard
+            if (pageCard != null) {
+                Spacer(modifier = Modifier.height(10.dp))
+                StatusPageCardView(
+                    card = pageCard,
+                    onOpenUrl = { url -> uriHandler.openUri(url) }
+                )
+            }
         }
 
         // 嵌套转发微博：通栏背景变色设计（无多余分割线，自然背景过渡）
@@ -431,6 +444,7 @@ private fun RetweetCard(
 ) {
     val morphState = LocalImageMorphState.current
     val sharedElementTarget = LocalSharedElementTarget.current
+    val retweetUriHandler = LocalUriHandler.current
     val retweetSectionKey = remember(retweet.idStr, retweet.mid, retweet.id) {
         retweet.getRetweetSectionSharedKey()
     }
@@ -534,6 +548,16 @@ private fun RetweetCard(
                 videoTitleFallback = retweet.videoTitleFallback(),
                 onImageClick = onImageClick,
                 onVideoClick = onVideoClick
+            )
+        }
+
+        // 原微博的页内卡片（文章 / 投票 / 问答）
+        val retweetPageCard = retweet.pageCard
+        if (retweetPageCard != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            StatusPageCardView(
+                card = retweetPageCard,
+                onOpenUrl = { url -> retweetUriHandler.openUri(url) }
             )
         }
     }

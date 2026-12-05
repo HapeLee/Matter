@@ -8,6 +8,8 @@ import org.kazusa.matter.core.network.WeiboApiService
 import org.kazusa.matter.data.repository.FavoriteState
 import org.kazusa.matter.data.repository.LikeRepository
 import org.kazusa.matter.data.repository.LikeState
+import org.kazusa.matter.data.repository.VoteRepository
+import org.kazusa.matter.data.repository.VoteUiState
 
 /** 全局注入的接口服务，供列表卡片里的即时交互使用。 */
 val LocalWeiboApiService = staticCompositionLocalOf<WeiboApiService?> { null }
@@ -32,3 +34,9 @@ val LocalCommentLikeStates = compositionLocalOf<State<Map<Long, LikeState>>> { m
 
 /** 收藏状态的只读快照，见 [LocalPostLikeStates]。 */
 val LocalFavoriteState = compositionLocalOf<State<FavoriteState>> { mutableStateOf(FavoriteState()) }
+
+/** 投票的提交入口；为空时投票卡片只展示结果（列表预览等场景）。 */
+val LocalVoteRepository = staticCompositionLocalOf<VoteRepository?> { null }
+
+/** 投票状态的只读快照（服务端回的新计票结果 + 正在提交的投票），见 [LocalPostLikeStates]。 */
+val LocalVoteState = compositionLocalOf<State<VoteUiState>> { mutableStateOf(VoteUiState()) }

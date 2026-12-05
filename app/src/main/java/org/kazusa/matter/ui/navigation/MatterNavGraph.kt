@@ -41,6 +41,7 @@ import org.kazusa.matter.core.network.WeiboApiService
 import org.kazusa.matter.core.session.WebSessionCookieStore
 import org.kazusa.matter.core.session.SessionExpiredBus
 import org.kazusa.matter.core.session.SessionExpiryReason
+import org.kazusa.matter.core.session.SessionRenewalCoordinator
 import org.kazusa.matter.data.repository.AuthRepository
 import org.kazusa.matter.data.repository.SessionProbe
 import org.kazusa.matter.data.repository.SearchHistoryRepository
@@ -53,6 +54,7 @@ import org.kazusa.matter.core.util.LocalOnlineEmojiImages
 import org.kazusa.matter.data.repository.LikeRepository
 import org.kazusa.matter.data.repository.PublishRepository
 import org.kazusa.matter.data.repository.RepostRepository
+import org.kazusa.matter.data.repository.VoteRepository
 import org.kazusa.matter.ui.composer.post.PostComposerScreen
 import org.kazusa.matter.ui.composer.repost.RepostComposerViewModel
 import org.kazusa.matter.ui.composer.repost.RepostSheet
@@ -64,7 +66,10 @@ import org.kazusa.matter.ui.components.LocalLikeRepository
 import org.kazusa.matter.ui.components.LocalPostLikeStates
 import org.kazusa.matter.ui.components.LocalRepostRequest
 import org.kazusa.matter.ui.components.LocalRepostStates
+import org.kazusa.matter.ui.components.SessionRenewalHost
 import org.kazusa.matter.ui.components.LocalUserActionScope
+import org.kazusa.matter.ui.components.LocalVoteRepository
+import org.kazusa.matter.ui.components.LocalVoteState
 import org.kazusa.matter.ui.components.LocalWeiboApiService
 import org.kazusa.matter.ui.components.MatterSnackbar
 import org.kazusa.matter.ui.saved.SavedPostsScreen
@@ -121,6 +126,9 @@ fun MatterNavGraph() {
     // 拆包会把「整张 Map」写进 CompositionLocal，一有变化就让所有卡片 / 评论行失效。
     val repostStates = repostRepository.postStates.collectAsStateWithLifecycle()
     val publishRepository = koinInject<PublishRepository>()
+    // 投票的提交入口与覆盖状态：卡片只读这一份，避免每条微博各建一个请求
+    val voteRepository = koinInject<VoteRepository>()
+    val voteState = voteRepository.state.collectAsStateWithLifecycle()
     val rootSnackbar = remember { SnackbarHostState() }
     val requestRepost: (WeiboStatusDto) -> Unit = remember(repostViewModel) {
         { post -> repostViewModel.open(post) }
@@ -133,6 +141,8 @@ fun MatterNavGraph() {
     val session by authPreferences.sessionFlow.collectAsStateWithLifecycle(initialValue = null)
     val isOnboardingCompleted by authPreferences.isOnboardingCompletedFlow.collectAsStateWithLifecycle(initialValue = null)
     val coroutineScope = rememberCoroutineScope()
+    // 静默续期的握手点：与 AuthRepository 共用同一个单例
+    val renewalCoordinator = koinInject<SessionRenewalCoordinator>()
 
     // 换账号时清空会话内的即时状态：点赞 / 关注覆盖、正文预存缓存与分组缓存都带着账号身份
     LaunchedEffect(session?.uid) {
@@ -142,6 +152,8 @@ fun MatterNavGraph() {
         groupRepository.clear()
         repostRepository.clear()
         repostViewModel.reset()
+        voteRepository.clear()
+        renewalCoordinator.cancel()
     }
 
     // 转发成功 / 失败的一次性提示：面板可能从任意页面唤起，统一在根上出示
@@ -218,6 +230,12 @@ fun MatterNavGraph() {
         sessionExpiredBus.expired.collect { reason ->
             val current = session ?: return@collect
             if (current.isLoggedIn && current.uid.isNotBlank() && current.uid != "guest") {
+                // 续期正在跑时，并发到达的 -100 不能抢先判死：等这一次的结果出来再说，
+                // 否则同时失败的几个请求会把「正在恢复」变成「立刻登出」。
+                if (renewalCoordinator.renewing.value) return@collect
+                // 与参考实现（One）一致：一次 -100 先尝试换一份新凭据，换不到才真的置失效。
+                // 续期是强制的，跳过 3 天间隔与失败退避 —— 此时已经没有「下次再说」的余地。
+                if (authRepository.renewSessionIfDue(force = true)) return@collect
                 // 原因会落盘，登录页据此显示「为什么退出了」，不再只有一句通用文案
                 authRepository.suspendSession(reason)
                 replaceRoot(Screen.Login)
@@ -236,6 +254,9 @@ fun MatterNavGraph() {
                 if (now - lastProbeElapsed >= SESSION_PROBE_INTERVAL_MS) {
                     lastProbeElapsed = now
                     coroutineScope.launch {
+                        // 先尝试静默续期：没到 3 天间隔时它是纯本地判断，几乎零成本；
+                        // 到了间隔就把旧凭据换成带新 ALF 的一份。失败不影响后续探活。
+                        authRepository.renewSessionIfDue()
                         if (authRepository.probeSession() == SessionProbe.EXPIRED) {
                             sessionExpiredBus.notifySessionExpired(SessionExpiryReason.PROBE_FAILED)
                         }
@@ -253,6 +274,8 @@ fun MatterNavGraph() {
         LocalSharedElementTarget provides sharedElementTarget,
         LocalFavoritesRepository provides favoritesRepository,
         LocalLikeRepository provides likeRepository,
+        LocalVoteRepository provides voteRepository,
+        LocalVoteState provides voteState,
         LocalPostLikeStates provides postLikeStates,
         LocalCommentLikeStates provides commentLikeStates,
         LocalRepostStates provides repostStates,
@@ -262,6 +285,8 @@ fun MatterNavGraph() {
         LocalWeiboApiService provides apiService
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
+            // 静默续期：仓库请求时才挂一个不可见 WebView，跑完即销毁
+            SessionRenewalHost(coordinator = renewalCoordinator)
             @OptIn(ExperimentalSharedTransitionApi::class)
             SharedTransitionLayout {
                 CompositionLocalProvider(

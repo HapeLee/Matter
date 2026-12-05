@@ -60,12 +60,16 @@ import org.kazusa.matter.data.model.SearchPageResult
 import org.kazusa.matter.data.model.SearchResultItem
 import org.kazusa.matter.data.model.SearchResultKind
 import org.kazusa.matter.data.model.StatusVisibility
+import org.kazusa.matter.data.model.StatusVote
 import org.kazusa.matter.data.model.TimelineResponse
 import org.kazusa.matter.data.model.UserAlbum
 import org.kazusa.matter.data.model.UserPostsPage
 import org.kazusa.matter.data.model.UserProfileDetail
 import org.kazusa.matter.data.model.UserTimelineResult
 import org.kazusa.matter.data.model.VideoFeedPage
+import org.kazusa.matter.data.model.VoteInfoDto
+import org.kazusa.matter.data.model.VotePageDto
+import org.kazusa.matter.data.model.VoteSnapshot
 import org.kazusa.matter.data.model.WeiboCardContainerDto
 import org.kazusa.matter.data.model.WeiboCardDto
 import org.kazusa.matter.data.model.WeiboCardResponse
@@ -79,6 +83,8 @@ import org.kazusa.matter.data.model.WeiboStatusDto
 import org.kazusa.matter.data.model.WeiboUserDto
 import org.kazusa.matter.data.model.WeiboUserListPage
 import org.kazusa.matter.data.model.classifySearchCard
+import org.kazusa.matter.data.model.extractVotePageJson
+import org.kazusa.matter.data.model.toStatusVote
 import org.kazusa.matter.data.model.parseUserProfileDetail
 import org.kazusa.matter.data.model.toHotSearchBoard
 import org.kazusa.matter.data.model.toSearchCardInfo
@@ -1574,6 +1580,116 @@ class WeiboApiService(
         } catch (e: Exception) {
             android.util.Log.e("WeiboApi", "getPostDetail failed", e)
             ApiResult.Error(message = e.localizedMessage ?: "获取微博详情异常", throwable = e)
+        }
+    }
+
+    /**
+     * 读取投票页快照（H5 投票页的 `window.__DATA__`）。
+     *
+     * 端点: `GET https://vote.weibo.com/h5/index/index?vote_id=…`
+     *
+     * 展示投票不需要它 —— 选项与票数在正文 `page_info.card_info` 里就有；
+     * 这里只为拿提交时必需的 `sk` 令牌，以及「已结束 / 已投」这类页面侧状态。
+     */
+    suspend fun getVoteSnapshot(voteId: String, cookie: String = ""): ApiResult<VoteSnapshot> {
+        val id = voteId.trim()
+        if (id.isEmpty()) return ApiResult.Error(message = "投票参数缺失")
+        val effectiveCookie = getEffectiveCookie(cookie)
+        return try {
+            val response = client.weiboGet(
+                voteEndpoint(
+                    path = "/h5/index/index",
+                    auth = WeiboAuth.Session(effectiveCookie),
+                    referer = "https://vote.weibo.com/h5/index/index?vote_id=$id"
+                )
+            ) {
+                parameter("vote_id", id)
+            }
+            if (response.status != HttpStatusCode.OK) {
+                return ApiResult.Error(code = response.status.value, message = "HTTP ${response.status}")
+            }
+            val html = withContext(Dispatchers.IO) { response.bodyText() }
+            val json = extractVotePageJson(html)
+                ?: return ApiResult.Error(message = "读取投票失败，请重新登录后再试，或在微博内投票")
+            val page = withContext(Dispatchers.IO) {
+                KtorClientFactory.jsonConfig.decodeFromString<VotePageDto>(json)
+            }
+            val vote = page.voteInfo?.toStatusVote(fallbackId = id)
+                ?: return ApiResult.Error(message = "投票数据缺失")
+            ApiResult.Success(VoteSnapshot(vote = vote, sk = page.sk))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.e("WeiboApi", "getVoteSnapshot failed", e)
+            ApiResult.Error(message = e.localizedMessage ?: "读取投票失败", throwable = e)
+        }
+    }
+
+    /**
+     * 提交投票。
+     *
+     * 端点: `POST https://vote.weibo.com/vote/h5/aj/vote/index`
+     * （表单：`vote_id` + `vote_optionids`（逗号分隔的选项 id）+ `sk`），
+     * 与 H5 投票页 `index.*.js` 里的 `voteIndex` 完全一致。
+     *
+     * 响应 `{code, msg, data.vote_info}`：`code == 1` 才算投成功，
+     * 并把服务端回的新计票结果映射回来（票数与占比以服务端为准）。
+     */
+    suspend fun submitVote(
+        voteId: String,
+        optionIds: List<String>,
+        sk: String,
+        cookie: String = ""
+    ): ApiResult<StatusVote> {
+        val id = voteId.trim()
+        val ids = optionIds.map { it.trim() }.filter { it.isNotEmpty() }
+        if (id.isEmpty() || ids.isEmpty()) return ApiResult.Error(message = "请先选择投票选项")
+        val effectiveCookie = getEffectiveCookie(cookie)
+        if (effectiveCookie.isBlank()) return ApiResult.Error(code = 401, message = "未登录，无法投票")
+        return try {
+            val response = client.weiboPostForm(
+                endpoint = voteEndpoint(
+                    path = "/vote/h5/aj/vote/index",
+                    auth = WeiboAuth.Session(effectiveCookie),
+                    referer = "https://vote.weibo.com/h5/index/index?vote_id=$id"
+                ),
+                form = parameters {
+                    append("vote_id", id)
+                    append("vote_optionids", ids.joinToString(","))
+                    if (sk.isNotBlank()) append("sk", sk)
+                }
+            )
+            if (response.status != HttpStatusCode.OK) {
+                return ApiResult.Error(code = response.status.value, message = "HTTP ${response.status}")
+            }
+            val root = response.jsonBody().jsonObject
+            val code = root["code"]?.jsonPrimitive?.intOrNull ?: 0
+            if (code != 1) {
+                val message = root["msg"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                return ApiResult.Error(code = code, message = message ?: "投票失败，请稍后重试")
+            }
+            val voteInfo = root["data"]?.jsonObject?.get("vote_info")
+            val updated = voteInfo?.let { element ->
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        KtorClientFactory.jsonConfig.decodeFromJsonElement<VoteInfoDto>(element)
+                    }.getOrNull()
+                }?.toStatusVote(fallbackId = id)
+            }
+            // 服务端没回完整 vote_info 时，至少把「已投 + 选项选中」标出来，避免界面像没成功
+            ApiResult.Success(
+                updated ?: StatusVote(
+                    id = id,
+                    title = "",
+                    hasVoted = true,
+                    options = emptyList()
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.e("WeiboApi", "submitVote failed", e)
+            ApiResult.Error(message = e.localizedMessage ?: "投票失败，请稍后重试", throwable = e)
         }
     }
 

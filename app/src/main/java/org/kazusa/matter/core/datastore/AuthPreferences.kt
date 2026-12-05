@@ -14,6 +14,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import org.kazusa.matter.core.session.CredentialCipher
@@ -53,6 +54,17 @@ class AuthPreferences(
         val GROUP_CUSTOM_ORDER = stringPreferencesKey("group_custom_order")
         val LAST_EXPIRE_REASON = stringPreferencesKey("last_expire_reason")
         val LAST_EXPIRE_AT = longPreferencesKey("last_expire_at")
+
+        /** 上一次拿到「全新凭据」的时间：登录成功与静默续期成功都会写。 */
+        val SESSION_RENEWED_AT = longPreferencesKey("session_renewed_at")
+
+        /**
+         * 上一次静默续期失败的时间。
+         *
+         * 失败不写成功时间的话，SSO 真的失效时每次启动都会挂一个 25 秒的隐藏 WebView；
+         * 但也不能和成功时间共用一个键，否则一次网络抖动要等 3 天才重试。
+         */
+        val SESSION_RENEWAL_FAILED_AT = longPreferencesKey("session_renewal_failed_at")
     }
 
     val lastGroupFlow: Flow<Pair<String?, String?>> = context.authDataStore.data
@@ -192,6 +204,8 @@ class AuthPreferences(
             // 登录成功即刷新生命周期：上一次的失效原因不再有意义
             prefs.remove(Keys.LAST_EXPIRE_REASON)
             prefs.remove(Keys.LAST_EXPIRE_AT)
+            // 刚拿到全新凭据，静默续期的计时从这里开始
+            prefs[Keys.SESSION_RENEWED_AT] = System.currentTimeMillis()
         }
     }
 
@@ -236,6 +250,74 @@ class AuthPreferences(
             if (newSubp != null && decodeCredential(prefs[Keys.SUBP]) != newSubp) {
                 prefs[Keys.SUBP] = encodeCredential(newSubp)
                 changed = true
+            }
+        }
+        return changed
+    }
+
+    /** 上一次拿到全新凭据的时间（毫秒）；从未记录过（老版本升级上来）返回 null。 */
+    suspend fun lastSessionRenewedAt(): Long? = context.authDataStore.data
+        .catch { exception ->
+            if (exception is IOException) emit(emptyPreferences()) else throw exception
+        }
+        .map { prefs -> prefs[Keys.SESSION_RENEWED_AT] }
+        .first()
+
+    /** 上一次静默续期失败的时间（毫秒）；从未记录过返回 null。 */
+    suspend fun lastSessionRenewalFailedAt(): Long? = context.authDataStore.data
+        .catch { exception ->
+            if (exception is IOException) emit(emptyPreferences()) else throw exception
+        }
+        .map { prefs -> prefs[Keys.SESSION_RENEWAL_FAILED_AT] }
+        .first()
+
+    /** 记录一次失败的续期尝试，用于退避重试。 */
+    suspend fun markSessionRenewalFailed(atMillis: Long) {
+        context.authDataStore.edit { prefs ->
+            prefs[Keys.SESSION_RENEWAL_FAILED_AT] = atMillis
+        }
+    }
+
+    /**
+     * 静默续期成功后的凭据替换。
+     *
+     * 与 [rotateCredentials] 的区别：续期拿到的是**整串新 Cookie**（含新的 `ALF`），
+     * 必须整体覆盖 `rawCookie`；而轮换只处理 `SUB`/`SUBP` 两个字段。
+     *
+     * 三条约束：
+     * - [expectedUid] 必须仍是当前 uid，否则说明续期期间换了号，丢弃；
+     * - 新凭据必须带 `SUB`（调用方已校验，这里再挡一次）；
+     * - 无论值是否变化，都记录 [renewedAt]：否则同值续期会让下次启动再跑一遍。
+     *
+     * @return 凭据值是否真的变了（`renewedAt` 总会被写入）。
+     */
+    suspend fun saveRenewedCredentials(
+        expectedUid: String,
+        sub: String,
+        subp: String,
+        rawCookie: String,
+        renewedAt: Long
+    ): Boolean {
+        if (sub.isBlank() || rawCookie.isBlank()) return false
+        var changed = false
+        context.authDataStore.edit { prefs ->
+            if ((prefs[Keys.UID] ?: "") != expectedUid) return@edit
+            if (decodeCredential(prefs[Keys.SUB]) != sub) {
+                prefs[Keys.SUB] = encodeCredential(sub)
+                changed = true
+            }
+            if (decodeCredential(prefs[Keys.SUBP]) != subp) {
+                writeCredential(prefs, Keys.SUBP, subp)
+                changed = true
+            }
+            if (decodeCredential(prefs[Keys.RAW_COOKIE]) != rawCookie) {
+                prefs[Keys.RAW_COOKIE] = encodeCredential(rawCookie)
+                changed = true
+            }
+            // 值没变就不算续期成功：不写计时、不清失败标记，让调用方按失败重试
+            if (changed) {
+                prefs[Keys.SESSION_RENEWED_AT] = renewedAt
+                prefs.remove(Keys.SESSION_RENEWAL_FAILED_AT)
             }
         }
         return changed
@@ -323,6 +405,9 @@ class AuthPreferences(
             // 主动登出后不该再显示「上次失效原因」，那是给自动失效用的解释
             prefs.remove(Keys.LAST_EXPIRE_REASON)
             prefs.remove(Keys.LAST_EXPIRE_AT)
+            // 续期计时跟着会话一起清：下次登录会重新写
+            prefs.remove(Keys.SESSION_RENEWED_AT)
+            prefs.remove(Keys.SESSION_RENEWAL_FAILED_AT)
         }
     }
 }

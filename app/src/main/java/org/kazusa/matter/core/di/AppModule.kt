@@ -16,6 +16,7 @@ import org.kazusa.matter.core.network.CookieFallbackSource
 import org.kazusa.matter.core.network.KtorClientFactory
 import org.kazusa.matter.core.network.ChatCometClient
 import org.kazusa.matter.core.network.WeiboApiService
+import org.kazusa.matter.core.session.SessionRenewalCoordinator
 import org.kazusa.matter.data.cache.TimelineCacheManager
 import org.kazusa.matter.data.cache.TimelinePositionManager
 import org.kazusa.matter.data.local.MatterDatabase
@@ -51,6 +52,7 @@ import org.kazusa.matter.data.repository.ReplyRepository
 import org.kazusa.matter.data.repository.LikeRepository
 import org.kazusa.matter.data.repository.RepostRepository
 import org.kazusa.matter.data.repository.SuggestionRepository
+import org.kazusa.matter.data.repository.VoteRepository
 import org.kazusa.matter.data.repository.PublishRepository
 import org.kazusa.matter.ui.composer.post.PostComposerViewModel
 import org.kazusa.matter.ui.composer.repost.RepostComposerViewModel
@@ -93,7 +95,9 @@ val dataModule = module {
     single { TimelineCacheManager(androidContext()) }
     single { TimelinePositionManager(androidContext()) }
 
-    single { AuthRepository(get(), get(), get()) }
+    // 静默续期的跨层握手点：仓库与续期 WebView 必须是同一个实例
+    single { SessionRenewalCoordinator() }
+    single { AuthRepository(get(), get(), get(), renewalCoordinator = get()) }
     single { TimelineRepository(get(), get(), get(), get(), get()) }
     single { GroupRepository(get(), get()) }
     single { HotFeedRepository(get(), get()) }
@@ -103,6 +107,8 @@ val dataModule = module {
     single { LikeRepository(get<WeiboApiService>()) }
     // 转发的唯一事实来源：卡片 / 正文的转发计数与「转发成功」事件都由它统一维护
     single { RepostRepository(get<WeiboApiService>()) }
+    // 投票的写入入口：sk 令牌缓存、并发互斥与「以服务端计票为准」的回写都在这里
+    single { VoteRepository(get<WeiboApiService>()) }
     single<ReplyImageReader> { AndroidReplyImageReader(androidContext()) }
     single { ReplyRepository(get<WeiboApiService>(), get<AuthPreferences>(), get<ReplyImageReader>()) }
     // 输入框的 @ / # 建议：评论、发微博、转发三个输入框共用同一份搜索口径

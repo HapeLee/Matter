@@ -193,6 +193,102 @@ data class WeiboStatusDto(
     }
 }
 
+/**
+ * 正文附带的页内卡片（文章 / 投票 / 问答）。
+ *
+ * 判据来自官方客户端的 `MblogCardInfo.O00oOoO0`（One 解包）：
+ * `source_type == "article"` / `object_type == "wenda"` / `object_type == "hudongvote"`。
+ * m.weibo.cn 上实测到的是 `page_info.type`（`article` / `video` / `webpage` / ...），
+ * 所以两套字段都认。
+ *
+ * 视频与话题卡不在此列：前者已并入 [mediaItems]，后者正文里本就有话题链接样式，
+ * 重复渲染只会变吵。
+ */
+val WeiboStatusDto.pageCard: StatusPageCard?
+    get() {
+        val info = pageInfo ?: return null
+        // 视频的 page_info 带 media_info，已经走媒体宫格
+        if (info.mediaInfo != null) return null
+        val type = info.type.orEmpty()
+        val objectType = info.objectType
+        val url = info.pageUrl?.takeIf { it.startsWith("http") }
+            ?: info.urlOri?.takeIf { it.startsWith("http") }
+        val kind = when {
+            type.equals("article", true) || objectType.equals("article", true) ->
+                StatusPageCardKind.ARTICLE
+            type.equals("vote", true) || objectType.equals("hudongvote", true) ->
+                StatusPageCardKind.VOTE
+            type.equals("wenda", true) || objectType.equals("wenda", true) ->
+                StatusPageCardKind.QA
+            // 只带 `type = "webpage"` 的投票 / 文章：列表接口（搜索、话题、推荐流）常见这种裁剪形态，
+            // `object_type` 已经丢了，唯一判据只剩 `page_url` 的域名与路径。
+            // 不收窄成「所有 webpage 都出卡」：普通网页链接正文里已有链接样式，多一张卡只会变吵。
+            url?.contains("vote.weibo.com", ignoreCase = true) == true ->
+                StatusPageCardKind.VOTE
+            url?.contains("/ttarticle/", ignoreCase = true) == true ->
+                StatusPageCardKind.ARTICLE
+            else -> return null
+        }
+        // 投票：完整数据在 card_info.vote_object 里（选项、票数、是否已投、截止时间）
+        val vote = if (kind == StatusPageCardKind.VOTE) info.cardInfo?.vote?.toStatusVote() else null
+        // 文章：content1 是文章标题，page_title 是作者名；投票的标题在 page_title / vote.content
+        val title = info.content1?.takeIf { it.isNotBlank() }
+            ?: info.content2?.takeIf { it.isNotBlank() }
+            ?: info.pageTitle?.takeIf { it.isNotBlank() }
+            ?: vote?.title?.takeIf { it.isNotBlank() }
+            ?: return null
+        val subtitle = when (kind) {
+            StatusPageCardKind.ARTICLE ->
+                info.pageTitle?.takeIf { it.isNotBlank() && it != title }
+                    ?: info.author?.screenName?.takeIf { it.isNotBlank() && it != title }
+            StatusPageCardKind.VOTE, StatusPageCardKind.QA ->
+                info.content2?.takeIf { it.isNotBlank() && it != title }
+                    ?: info.tips?.takeIf { it.isNotBlank() }
+        }
+        return StatusPageCard(
+            kind = kind,
+            title = title,
+            subtitle = subtitle,
+            coverUrl = info.pagePic?.takeIf { it.isNotBlank() },
+            url = url,
+            vote = vote
+        )
+    }
+
+/**
+ * `card_info.vote_object` → 展示模型。
+ *
+ * `part_num` / `part_ratio` 服务端给的是字符串（`"267"` / `"0.14"`），拆不动就当 0；
+ * 选项 id 缺失的条目直接丢掉 —— 没有 id 就无法提交，留着只会是点了没反应的假入口。
+ */
+private fun WeiboVoteObjectDto.toStatusVote(): StatusVote? {
+    val voteId = id?.takeIf { it.isNotBlank() } ?: return null
+    val mapped = options.mapNotNull { option ->
+        val optionId = option.id?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        StatusVoteOption(
+            id = optionId,
+            text = option.content,
+            votes = option.partNum.trim().toIntOrNull() ?: 0,
+            ratio = option.partRatio.trim().toFloatOrNull()?.coerceIn(0f, 1f) ?: 0f,
+            selected = option.selected == 1
+        )
+    }
+    if (mapped.isEmpty()) return null
+    return StatusVote(
+        id = voteId,
+        title = content?.takeIf { it.isNotBlank() }.orEmpty(),
+        authorName = userNick?.takeIf { it.isNotBlank() },
+        participantCount = participantCount ?: mapped.sumOf { it.votes },
+        participantUnit = participantUnit.takeIf { it.isNotBlank() } ?: "票",
+        multiSelect = multiSelect == 1,
+        minChoices = minimum?.takeIf { it > 0 } ?: 1,
+        maxChoices = maximum?.takeIf { it > 0 } ?: (if (multiSelect == 1) mapped.size else 1),
+        hasVoted = parted == 1 || mapped.any { it.selected },
+        expireAtMillis = expireDate?.takeIf { it > 0 }?.times(1000L),
+        options = mapped
+    )
+}
+
 /** `mix_media_info` 里的单个媒体条目，`type == "pic"` 时 [data] 为图片，`"video"` 时为封面 + 播放信息 */
 private fun WeiboMixMediaItemDto.toStatusMediaItem(hostMid: String): StatusMediaItem? =
     when (type?.lowercase()) {
@@ -297,12 +393,99 @@ data class WeiboPicUrlDto(
     @SerialName("original_pic") val originalPic: String? = null
 )
 
+/**
+ * `page_info`：微博正文下方附带的「页内卡片」。
+ *
+ * 同一个结构承载多种卡片，靠 `type` / `object_type` 区分（实测 2026-11-23）：
+ * - `type = "article"`：头条文章，`content1` 是文章标题、`page_title` 是作者名、
+ *   `page_url` 指向 `weibo.com/ttarticle/p/show`。
+ * - `type = "video"`：视频，由 `media_info` 承载，走 [mediaItems] 而不是卡片。
+ * - `type = "webpage"` / `"topic"` / `"search_topic"` / `"place"`：话题与网页链接，
+ *   正文里已有链接样式，不重复渲染。
+ *
+ * 投票（实测 2026-11-23，微博 5368125046656614）：`type = "23"`（数字串）、
+ * `object_type = "hudongvote"`、`page_title` 是投票标题，选项与票数不在 `page_info` 顶层，
+ * 而是嵌在 `card_info.vote_object` 里 —— 见 [WeiboPageCardInfoDto]。
+ */
 @Serializable
 data class WeiboPageInfoDto(
     val type: String? = null,
+    /** 可能是字符串（`"wenda"`）也可能是数字（文章为 5），统一按字符串读。 */
+    @Serializable(with = FlexibleStringSerializer::class) @SerialName("object_type") val objectType: String = "",
     @SerialName("page_title") val pageTitle: String? = null,
+    @SerialName("page_desc") val pageDesc: String? = null,
     @Serializable(with = WeiboPagePicSerializer::class) @SerialName("page_pic") val pagePic: String? = null,
-    @SerialName("media_info") val mediaInfo: WeiboMediaInfoDto? = null
+    @SerialName("page_url") val pageUrl: String? = null,
+    /** 正文里的短链（`http://t.cn/...`），`page_url` 缺失时用它兜底。 */
+    @SerialName("url_ori") val urlOri: String? = null,
+    /** 文章标题；投票与问答的主文案也在这里。 */
+    @SerialName("content1") val content1: String? = null,
+    @SerialName("content2") val content2: String? = null,
+    @SerialName("content3") val content3: String? = null,
+    val icon: String? = null,
+    val tips: String? = null,
+    val author: WeiboPageAuthorDto? = null,
+    @SerialName("media_info") val mediaInfo: WeiboMediaInfoDto? = null,
+    /** 互动类卡片（目前只用到投票）的完整数据，见 [WeiboPageCardInfoDto]。 */
+    @SerialName("card_info") val cardInfo: WeiboPageCardInfoDto? = null
+)
+
+/**
+ * `page_info.card_info`：互动卡片的载荷。
+ *
+ * 投票的全部内容都在这里 —— `vote_object` 自带标题、选项、每项票数与占比、
+ * 是否已投、截止时间，**不需要再请求一次投票页**。这一点有真实抓包佐证，
+ * 不要改回「点开链接才知道结果」。
+ */
+@Serializable
+data class WeiboPageCardInfoDto(
+    @Serializable(with = FlexibleIntSerializer::class) @SerialName("card_type") val cardType: Int? = null,
+    @SerialName("page_id") val pageId: String? = null,
+    @SerialName("vote_object") val vote: WeiboVoteObjectDto? = null
+)
+
+/** 投票主体（`card_info.vote_object`）。 */
+@Serializable
+data class WeiboVoteObjectDto(
+    /** 投票句柄，如 `2026_11687382_-_db18a6`，与 `page_url` 的 `vote_id` 同源。 */
+    val id: String? = null,
+    /** 投票标题。 */
+    val content: String? = null,
+    @Serializable(with = FlexibleLongSerializer::class) @SerialName("user_id") val userId: Long? = null,
+    @SerialName("user_nick") val userNick: String? = null,
+    /** 截止时间（Unix 秒）。已经过期即「已结束」，此时只能看结果。 */
+    @Serializable(with = FlexibleLongSerializer::class) @SerialName("expire_date") val expireDate: Long? = null,
+    /** 1 = 多选。 */
+    @Serializable(with = FlexibleIntSerializer::class) @SerialName("is_multi_select") val multiSelect: Int? = null,
+    @Serializable(with = FlexibleIntSerializer::class) val minimum: Int? = null,
+    @Serializable(with = FlexibleIntSerializer::class) val maximum: Int? = null,
+    /** 1 = 当前账号已参与。 */
+    @Serializable(with = FlexibleIntSerializer::class) val parted: Int? = null,
+    /** 参与人次（单位见 `part_num_unitname`，通常为「票」）。 */
+    @Serializable(with = FlexibleIntSerializer::class) @SerialName("part_info") val participantCount: Int? = null,
+    @Serializable(with = FlexibleStringSerializer::class) @SerialName("part_num_unitname") val participantUnit: String = "",
+    @Serializable(with = FlexibleIntSerializer::class) @SerialName("vote_type") val voteType: Int? = null,
+    @SerialName("vote_list") val options: List<WeiboVoteOptionDto> = emptyList()
+)
+
+/** 单个投票选项（`card_info.vote_object.vote_list[]`）。 */
+@Serializable
+data class WeiboVoteOptionDto(
+    val id: String? = null,
+    val content: String = "",
+    val pic: String? = null,
+    /** 1 = 当前账号选了这一项。 */
+    @Serializable(with = FlexibleIntSerializer::class) val selected: Int? = null,
+    @Serializable(with = FlexibleStringSerializer::class) @SerialName("part_num") val partNum: String = "",
+    /** 占比，形如 `"0.14"`（字符串小数，不是百分数）。 */
+    @Serializable(with = FlexibleStringSerializer::class) @SerialName("part_ratio") val partRatio: String = "",
+    @Serializable(with = FlexibleIntSerializer::class) @SerialName("is_answer") val isAnswer: Int? = null
+)
+
+@Serializable
+data class WeiboPageAuthorDto(
+    @SerialName("screen_name") val screenName: String? = null,
+    @SerialName("profile_image_url") val profileImageUrl: String? = null
 )
 
 /**

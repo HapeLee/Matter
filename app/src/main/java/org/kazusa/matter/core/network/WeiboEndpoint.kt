@@ -33,7 +33,16 @@ internal enum class WeiboHost(
     WEB("https://weibo.com", "https://weibo.com/"),
     MOBILE("https://m.weibo.cn", "https://m.weibo.cn/"),
     OPEN_API("https://api.weibo.com", null),
-    PASSPORT("https://passport.weibo.com", null)
+    PASSPORT("https://passport.weibo.com", null),
+
+    /**
+     * 投票站 `vote.weibo.com`。
+     *
+     * 投票数据本身就在微博正文的 `page_info.card_info` 里，这里只在**提交/取消投票**时用：
+     * H5 投票页（`/h5/index/index`）下发 `window.__DATA__.sk`，随后的写请求要带它。
+     * 登录态与 `weibo.com` 同域（`SUB` 在 `.weibo.com` 上），不需要另做一次 SSO。
+     */
+    VOTE("https://vote.weibo.com", "https://vote.weibo.com/")
 }
 
 /**
@@ -90,6 +99,12 @@ internal fun passportEndpoint(
     auth: WeiboAuth = WeiboAuth.Guest,
     referer: String? = null
 ): WeiboEndpoint = WeiboEndpoint(WeiboHost.PASSPORT, path, auth, referer)
+
+internal fun voteEndpoint(
+    path: String,
+    auth: WeiboAuth,
+    referer: String? = null
+): WeiboEndpoint = WeiboEndpoint(WeiboHost.VOTE, path, auth, referer)
 
 internal fun openApiEndpoint(
     path: String,
