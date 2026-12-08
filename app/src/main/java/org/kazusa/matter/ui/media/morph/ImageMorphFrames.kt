@@ -8,8 +8,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.IntSize
 import coil3.request.ImageRequest
 import coil3.request.crossfade
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 import org.kazusa.matter.data.model.WeiboImageSize
 import org.kazusa.matter.data.model.canDowngradeToWeiboThumbnail
 import org.kazusa.matter.data.model.withWeiboImageSize
@@ -34,8 +37,26 @@ object ImageRatioCache {
 }
 
 /**
+ * 内存缓存键：显式解码尺寸必须进键。
+ *
+ * Coil 一旦拿到自定义 `memoryCacheKey`，就不再往键上附加 `coil#size`，
+ * 而 `isCacheValueValidForSize` 对「没有尺寸记录」的缓存值一律放行
+ * （默认 `Precision.INEXACT`）。也就是说沿用同一个 URL 当键时，
+ * 信息流宫格、形变飞行层先解码的小位图会直接顶掉全屏层的大图请求，
+ * 表现为「查看原图」依旧糊。把尺寸写进键，才能让不同解码尺寸各存一份。
+ */
+fun stableImageMemoryCacheKey(
+    dataUrl: String,
+    targetWidth: Int = 0,
+    targetHeight: Int = 0
+): String =
+    if (targetWidth > 0 && targetHeight > 0) "$dataUrl#$targetWidth*$targetHeight" else dataUrl
+
+/**
  * 为全屏形变大图、飞行图片与信息流缩略图构建统一稳定的 Coil 缓存键 ImageRequest：
- * - [dataUrl] 作为真正的请求地址与 memory/disk 缓存键；
+ * - [dataUrl] 作为真正的请求地址与 disk 缓存键；
+ * - 内存缓存键为 [stableImageMemoryCacheKey]：指定解码尺寸时带上尺寸，
+ *   未指定时退化为 [dataUrl]，与信息流宫格、占位图共用同一份位图；
  * - [placeholderUrl] 作为占位位图缓存键：信息流已解码的缩略图档位可被全屏原图直接复用，
  *   先显示缩略图再无缝替换为原图，杜绝重解码白屏与闪烁；
  * - 关闭 crossfade，消除多层占位图淡入淡出产生的画面闪烁。
@@ -43,18 +64,66 @@ object ImageRatioCache {
 @Composable
 fun rememberStableImageRequest(
     dataUrl: String,
-    placeholderUrl: String = dataUrl
+    placeholderUrl: String = dataUrl,
+    /** 非 0 时显式指定解码尺寸，避免 Coil 按布局约束把超长图压成极窄的位图。 */
+    targetWidth: Int = 0,
+    targetHeight: Int = 0
 ): ImageRequest {
     val context = LocalContext.current
-    return remember(dataUrl, placeholderUrl) {
+    return remember(dataUrl, placeholderUrl, targetWidth, targetHeight) {
         ImageRequest.Builder(context)
             .data(dataUrl)
-            .memoryCacheKey(dataUrl)
+            .apply {
+                if (targetWidth > 0 && targetHeight > 0) {
+                    size(targetWidth, targetHeight)
+                }
+            }
+            .memoryCacheKey(stableImageMemoryCacheKey(dataUrl, targetWidth, targetHeight))
             .diskCacheKey(dataUrl)
             .placeholderMemoryCacheKey(placeholderUrl)
             .crossfade(false)
             .build()
     }
+}
+
+/**
+ * 全屏查看器高分辨率层的解码尺寸。
+ *
+ * Coil 默认按 Composable 的布局约束（约一屏宽高）解码，并保持纵横比 FIT：
+ * 对长图而言，为了塞进屏幕高度会先按高度缩，宽度会被压到一两百像素，
+ * 点击「查看原图」后看到的仍然是低分辨率图。这里改为**固定屏幕宽度**、
+ * 按真实纵横比推导高度，并给总像素与单边长度设上限，避免超长截图 OOM。
+ *
+ * @return 解码尺寸；宽高或纵横比未知时返回 null，交给 Coil 默认逻辑。
+ */
+fun computeViewerDecodeSize(
+    containerWidth: Int,
+    imageRatio: Float,
+    maxPixels: Long = 12_000_000L,
+    maxDimension: Int = 16_384
+): IntSize? {
+    if (containerWidth <= 0 || imageRatio <= 0f || !imageRatio.isFinite()) return null
+    var width = containerWidth.toDouble()
+    var height = width / imageRatio
+    if (!height.isFinite() || height <= 0.0) return null
+
+    // 先限制单边，再限制总像素；两次都按同一比例缩放，保持纵横比。
+    val longest = maxOf(width, height)
+    if (longest > maxDimension) {
+        val scale = maxDimension / longest
+        width *= scale
+        height *= scale
+    }
+    val pixels = width * height
+    if (pixels > maxPixels) {
+        val scale = sqrt(maxPixels / pixels)
+        width *= scale
+        height *= scale
+    }
+    return IntSize(
+        width = width.roundToInt().coerceAtLeast(1),
+        height = height.roundToInt().coerceAtLeast(1)
+    )
 }
 
 /**

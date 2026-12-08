@@ -69,8 +69,10 @@ import org.kazusa.matter.core.util.NetworkMonitor
 import org.kazusa.matter.core.util.WeiboImageProbe
 import org.kazusa.matter.data.model.WeiboImageSize
 import org.kazusa.matter.data.model.withWeiboImageSize
+import org.kazusa.matter.ui.media.morph.computeViewerDecodeSize
 import org.kazusa.matter.ui.media.morph.rememberStableImageRequest
 import org.kazusa.matter.ui.media.morph.morphThumbnailUrl
+import org.kazusa.matter.ui.media.morph.stableImageMemoryCacheKey
 import org.kazusa.matter.ui.navigation.weiboSharedElement
 import coil3.compose.AsyncImage
 import coil3.compose.AsyncImagePainter
@@ -259,19 +261,13 @@ fun ImageViewerScreen(
             }
             val displayOriginal = (shouldAuto || isForced) && !originalDisabled
 
-            val isMediumCached = remember(mediumUrl) {
-                context.imageLoader.memoryCache?.get(MemoryCache.Key(mediumUrl)) != null
-            }
-
             ZoomableImagePage(
                 url = originalUrl,
                 dataUrl = if (displayOriginal) targetOriginalUrl else mediumUrl,
-                // 原图优先复用刚看过的中等档位图（若在内存缓存中），否则复用信息流宫格已解码的缩略图
-                placeholderUrl = if (displayOriginal && isMediumCached && mediumUrl != targetOriginalUrl) {
-                    mediumUrl
-                } else {
-                    gridUrl
-                },
+                // 占位始终用信息流宫格已解码的缩略图：它与形变飞行层的末帧是同一份位图，
+                // 交接时不跳变；中图档位现在按解码尺寸分别缓存，页面级无法预判是否命中，
+                // 不再作为占位候选。
+                placeholderUrl = gridUrl,
                 onBackClick = onBackClick,
                 onDismissDrag = { dy ->
                     coroutineScope.launch {
@@ -424,6 +420,14 @@ private fun ZoomableImagePage(
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
     var imageRatio by remember(url) { mutableFloatStateOf(ImageRatioCache.get(url) ?: 0f) }
     var isLoading by remember { mutableStateOf(true) }
+
+    // 长图按屏幕宽度解码，避免 Coil 按屏幕高度 FIT 后把宽度压到一两百像素
+    val decodeSize = remember(containerSize, imageRatio, url) {
+        computeViewerDecodeSize(
+            containerWidth = if (containerSize.width > 0) containerSize.width else 1080,
+            imageRatio = if (imageRatio > 0f) imageRatio else ImageRatioCache.get(url) ?: 0f
+        )
+    }
 
     val zoomController = remember(scope) {
         DefaultZoomController(
@@ -625,8 +629,15 @@ private fun ZoomableImagePage(
         contentAlignment = Alignment.Center
     ) {
         val context = LocalContext.current
+        // 只用来决定首帧是否直接 100% 呈现（避免多一次占位淡入），键一旦变化会重建 Animatable，
+        // 所以按 dataUrl 记忆，尺寸只取首次组合时的值。
+        val initialCacheKey = stableImageMemoryCacheKey(
+            dataUrl = dataUrl,
+            targetWidth = decodeSize?.width ?: 0,
+            targetHeight = decodeSize?.height ?: 0
+        )
         val isDataCached = remember(dataUrl) {
-            context.imageLoader.memoryCache?.get(MemoryCache.Key(dataUrl)) != null
+            context.imageLoader.memoryCache?.get(MemoryCache.Key(initialCacheKey)) != null
         }
         val highResAlpha = remember(dataUrl) {
             Animatable(if (isDataCached) 1f else 0f)
@@ -656,7 +667,12 @@ private fun ZoomableImagePage(
             }
 
             // 第二层：高清大图/原图顶层（High-Res Overlay Layer）
-            val imageRequest = rememberStableImageRequest(dataUrl, placeholderUrl)
+            val imageRequest = rememberStableImageRequest(
+                dataUrl = dataUrl,
+                placeholderUrl = placeholderUrl,
+                targetWidth = decodeSize?.width ?: 0,
+                targetHeight = decodeSize?.height ?: 0
+            )
             AsyncImage(
                 model = imageRequest,
                 contentDescription = "查看大图",

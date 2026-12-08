@@ -455,21 +455,13 @@ fun ImageMorphOverlay(
                 }
                 val displayOriginal = (shouldAuto || isForced) && !originalDisabled
 
-                val context = LocalContext.current
-                val isMediumCached = remember(mediumUrl) {
-                    context.imageLoader.memoryCache?.get(MemoryCache.Key(mediumUrl)) != null
-                }
-
                 MorphZoomablePage(
                     url = originalUrl,
                     dataUrl = if (displayOriginal) targetOriginalUrl else mediumUrl,
-                    // 原图优先复用刚看过的中等档位图（若在内存缓存中），否则复用信息流宫格已解码的缩略图，
-                    // 实现「缩略图 → 原图」的无缝升级，杜绝白屏与闪烁
-                    placeholderUrl = if (displayOriginal && isMediumCached && mediumUrl != targetOriginalUrl) {
-                        mediumUrl
-                    } else {
-                        gridUrl
-                    },
+                    // 占位始终用信息流宫格已解码的缩略图：它与形变飞行层的末帧是同一份位图，
+                    // 展开交接时不会跳变；中图档位现在按解码尺寸分别缓存，页面级无法预判是否命中，
+                    // 不再作为占位候选。
+                    placeholderUrl = gridUrl,
                     liveVideoUrl = if (pagerState.currentPage == pageIndex) currentLiveVideoUrl else null,
                     isLivePlaying = if (pagerState.currentPage == pageIndex) isLivePlaying else false,
                     onLongPressChanged = { pressing ->
@@ -697,6 +689,14 @@ private fun MorphZoomablePage(
     val getCurW = { if (containerSize.width > 0) containerSize.width.toFloat() else 1080f }
     val getCurH = { if (containerSize.height > 0) containerSize.height.toFloat() else 2400f }
     val getCurRatio = { if (imageRatio > 0f) imageRatio else (ImageRatioCache.get(url) ?: (getCurW() / getCurH())) }
+
+    // 长图按屏幕宽度解码，避免 Coil 按屏幕高度 FIT 后把宽度压到一两百像素
+    val decodeSize = remember(containerSize, imageRatio, url) {
+        computeViewerDecodeSize(
+            containerWidth = getCurW().toInt(),
+            imageRatio = getCurRatio()
+        )
+    }
 
     Box(
         modifier = modifier
@@ -929,8 +929,14 @@ private fun MorphZoomablePage(
         contentAlignment = Alignment.Center
     ) {
         val context = LocalContext.current
+        // 只用来决定首帧是否直接 100% 呈现；键一旦变化会重建 Animatable，故按 dataUrl 记忆。
+        val initialCacheKey = stableImageMemoryCacheKey(
+            dataUrl = dataUrl,
+            targetWidth = decodeSize?.width ?: 0,
+            targetHeight = decodeSize?.height ?: 0
+        )
         val isDataCached = remember(dataUrl) {
-            context.imageLoader.memoryCache?.get(MemoryCache.Key(dataUrl)) != null
+            context.imageLoader.memoryCache?.get(MemoryCache.Key(initialCacheKey)) != null
         }
         val highResAlpha = remember(dataUrl) {
             Animatable(if (isDataCached) 1f else 0f)
@@ -956,7 +962,7 @@ private fun MorphZoomablePage(
             contentAlignment = Alignment.Center
         ) {
             // 第一层：稳态缩略图垫底层（Base Thumbnail Layer）
-            // 始终复用已存在于 Coil MemoryCache 中的缩略图/中图，以 100% 不透明度垫底，
+            // 始终复用已存在于 Coil MemoryCache 中的宫格缩略图，以 100% 不透明度垫底，
             // 彻底杜绝白屏、黑闪或透明穿透，保证从展开飞行动画结束的那一帧起就有画面！
             if (highResAlpha.value < 1f && placeholderUrl != dataUrl) {
                 val baseRequest = rememberStableImageRequest(dataUrl = placeholderUrl)
@@ -971,7 +977,12 @@ private fun MorphZoomablePage(
             // 第二层：高清大图/原图顶层（High-Res Overlay Layer）
             // 若已命中内存缓存则瞬时 100% 呈现；若需异步网络加载/磁盘解码，就绪后以 180ms 单向平滑淡入覆盖在缩略图上，
             // 产生如相机对焦般从微弱模糊自然过渡到极度锐利的无感视觉体验，零跳变、零闪烁！
-            val stableRequest = rememberStableImageRequest(dataUrl = dataUrl, placeholderUrl = placeholderUrl)
+            val stableRequest = rememberStableImageRequest(
+                dataUrl = dataUrl,
+                placeholderUrl = placeholderUrl,
+                targetWidth = decodeSize?.width ?: 0,
+                targetHeight = decodeSize?.height ?: 0
+            )
             AsyncImage(
                 model = stableRequest,
                 contentDescription = "查看大图",
