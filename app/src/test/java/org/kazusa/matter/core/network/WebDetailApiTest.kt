@@ -44,14 +44,15 @@ class WebDetailApiTest {
     }
 
     @Test
-    fun hotCommentsUseBuildCommentsWithFlowOne() = runBlocking {
+    fun hotCommentsUseBuildCommentsWithFlowZero() = runBlocking {
         val client = cookieAwareClient { request ->
             assertEquals("/ajax/statuses/buildComments", request.url.encodedPath)
             assertEquals("5357831171867297", request.url.parameters["id"])
             // is_mix=0 + fetch_level=0 才是一级评论，缺了会拿到楼中楼
             assertEquals("0", request.url.parameters["is_mix"])
             assertEquals("0", request.url.parameters["fetch_level"])
-            assertEquals("1", request.url.parameters["flow"])
+            // 网页端 flow=0 才是按热度，flow=1 是按时间
+            assertEquals("0", request.url.parameters["flow"])
             assertEquals("20", request.url.parameters["count"])
             assertNull(request.url.parameters["max_id"])
             respond(
@@ -73,9 +74,9 @@ class WebDetailApiTest {
     }
 
     @Test
-    fun timeOrderedCommentsUseFlowZeroAndSendCursor() = runBlocking {
+    fun timeOrderedCommentsUseFlowOneAndSendCursor() = runBlocking {
         val client = cookieAwareClient { request ->
-            assertEquals("0", request.url.parameters["flow"])
+            assertEquals("1", request.url.parameters["flow"])
             assertEquals("1456657314135", request.url.parameters["max_id"])
             respond("""{"ok":1,"data":[],"total_number":0,"max_id":0}""")
         }

@@ -54,6 +54,37 @@ val String?.isWeiboCdnImage: Boolean
     }
 
 /**
+ * 当前地址的尺寸路径段（如 `large` / `bmiddle` / `orj360`）；非微博 CDN 或无法解析时为 null。
+ */
+fun String?.weiboImageSizeSegment(): String? {
+    val url = this ?: return null
+    if (url.isBlank()) return null
+    val hostStart = url.indexOf("://").let { if (it < 0) 0 else it + 3 }
+    val pathStart = url.indexOf('/', hostStart)
+    if (pathStart <= hostStart) return null
+    val host = url.substring(hostStart, pathStart)
+    if (!host.endsWith(WEIBO_IMAGE_HOST_SUFFIX)) return null
+    val pathEnd = url.indexOf('/', pathStart + 1).let { if (it < 0) url.length else it }
+    return url.substring(pathStart + 1, pathEnd).takeIf { it.isNotBlank() }
+}
+
+/**
+ * 是否可以从当前档位安全降到 [WeiboImageSize.THUMBNAIL]。
+ *
+ * 只有服务端明确下发过标准大图档（`large` / `largest` / `original`）时才这么做：
+ * 评论楼中楼常见只给 `orj360` / `thumbnail` / `woriginal`，这些地址本身可用，
+ * 但 CDN 未必生成了对应的 `bmiddle` 派生图，强行改写会得到一个 404/403 的地址。
+ */
+private val WEIBO_THUMBNAIL_SOURCE_SEGMENTS = setOf("large", "largest", "mw2000", "original")
+
+/** 是否处于服务端明确下发的标准大图档位。 */
+val String?.isStandardWeiboLargeTier: Boolean
+    get() = weiboImageSizeSegment()?.let { it in WEIBO_THUMBNAIL_SOURCE_SEGMENTS } == true
+
+val String?.canDowngradeToWeiboThumbnail: Boolean
+    get() = isStandardWeiboLargeTier
+
+/**
  * 把微博 CDN 图片地址切换到指定尺寸档位。
  *
  * - 非微博 CDN 地址、或路径段无法识别的地址原样返回，绝不破坏 URL；

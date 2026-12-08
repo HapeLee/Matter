@@ -1,6 +1,7 @@
 ﻿package org.kazusa.matter.core.network
 
 import org.kazusa.matter.data.model.CommentsDataDto
+import org.kazusa.matter.data.model.canDowngradeToWeiboThumbnail
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -112,5 +113,54 @@ class CommentRepliesResponseTest {
         assertEquals("请登录", denied.message)
         assertTrue(decodeCommentReplies("""{"ok":1}""") is ApiResult.Error)
         assertTrue(decodeCommentReplies("""{"ok":1,"data":{"ok":0,"msg":"失败","data":[]}}""") is ApiResult.Error)
+    }
+
+    /**
+     * 评论楼中楼常只下发 `woriginal` / `orj360` / `thumbnail`，没有 `large`。
+     * 这些地址本身就是 CDN 可用的展示档；若强行改写成 `large`，会构造出不存在的 URL
+     * （微博 CDN 回 403/404，界面表现为评论配图偶发空白）。
+     */
+    @Test
+    fun commentImagesKeepTheTierProvidedByServerInsteadOfInventingLarge() {
+        val page = KtorClientFactory.jsonConfig.decodeFromString<CommentsDataDto>(
+            """{"data":[
+                {"id":1,"text":"微相册","pic_ids":["p1"],
+                 "pic_infos":{"p1":{"woriginal":{"url":"https://wx1.sinaimg.cn/woriginal/p1.jpg"}}}},
+                {"id":2,"text":"hotflow 单图","pic":{"pid":"p2",
+                 "url":"https://wx1.sinaimg.cn/orj360/p2.jpg"}},
+                {"id":3,"text":"旧字段","pic_urls":[{
+                 "thumbnail_pic":"https://wx1.sinaimg.cn/thumbnail/p3.jpg"}]},
+                {"id":4,"text":"标准档","pic_ids":["p4"],
+                 "pic_infos":{"p4":{"large":{"url":"https://wx1.sinaimg.cn/large/p4.jpg"}}}}
+            ]}"""
+        )
+        assertEquals(
+            listOf("https://wx1.sinaimg.cn/woriginal/p1.jpg"),
+            page.data[0].imageUrls
+        )
+        assertEquals(
+            listOf("https://wx1.sinaimg.cn/orj360/p2.jpg"),
+            page.data[1].imageUrls
+        )
+        assertEquals(
+            listOf("https://wx1.sinaimg.cn/thumbnail/p3.jpg"),
+            page.data[2].imageUrls
+        )
+        assertEquals(
+            listOf("https://wx1.sinaimg.cn/large/p4.jpg"),
+            page.data[3].imageUrls
+        )
+    }
+
+    @Test
+    fun onlyStandardLargeTiersCanBeDowngradedToGridThumbnail() {
+        assertTrue("https://wx1.sinaimg.cn/large/a.jpg".canDowngradeToWeiboThumbnail)
+        assertTrue("https://wx1.sinaimg.cn/original/a.jpg".canDowngradeToWeiboThumbnail)
+        assertTrue("https://wx1.sinaimg.cn/largest/a.jpg".canDowngradeToWeiboThumbnail)
+
+        assertFalse("https://wx1.sinaimg.cn/orj360/a.jpg".canDowngradeToWeiboThumbnail)
+        assertFalse("https://wx1.sinaimg.cn/thumbnail/a.jpg".canDowngradeToWeiboThumbnail)
+        assertFalse("https://wx1.sinaimg.cn/woriginal/a.jpg".canDowngradeToWeiboThumbnail)
+        assertFalse("https://cdn.example.com/large/a.jpg".canDowngradeToWeiboThumbnail)
     }
 }

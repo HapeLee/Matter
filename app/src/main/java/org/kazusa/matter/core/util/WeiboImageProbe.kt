@@ -121,10 +121,10 @@ object WeiboImageProbe {
             }
         }
 
-        // 若所有档位均探测失败（如离线或网络异常），默认以 large 兜底
-        val fallbackUrl = rawUrl.withWeiboImageSize(WeiboImageSize.LARGE) ?: rawUrl
+        // 若所有档位均探测失败（如离线或该图只有 orj360/woriginal 等非标准档），
+        // 用调用方给的原始地址兜底：它本身就是列表里已经能显示的可用地址。
         val fallbackResult = ImageProbeResult(
-            targetUrl = fallbackUrl,
+            targetUrl = rawUrl,
             contentLength = -1L,
             tier = WeiboImageSize.LARGE
         )

@@ -48,6 +48,7 @@ import org.kazusa.matter.data.model.StatusMediaItem
 import org.kazusa.matter.data.model.VideoStreamInfo
 import org.kazusa.matter.data.model.WeiboImageSize
 import org.kazusa.matter.data.model.WeiboStatusDto
+import org.kazusa.matter.data.model.canDowngradeToWeiboThumbnail
 import org.kazusa.matter.data.model.extractWeiboPicId
 import org.kazusa.matter.data.model.withWeiboImageSize
 import org.kazusa.matter.ui.media.morph.ImageRatioCache
@@ -72,13 +73,17 @@ private val VideoCardShape = RoundedCornerShape(8.dp)
 private const val NINE_GRID_CELL_COUNT = 9
 
 /**
- * 信息流媒体区实际请求的地址：降到缩略图档位（约 440px），原图仅在查看器按需加载。
+ * 信息流媒体区实际请求的地址：标准大图档降到缩略图档（约 440px），原图仅在查看器按需加载。
  *
- * 动图（.gif）保持原档位，避免降档后丢失动画质量；非微博 CDN 图片由
- * [withWeiboImageSize] 自行原样返回。
+ * 只对服务端下发的 `large` / `largest` / `mw2000` / `original` 降档；评论楼中楼常见
+ * `orj360` / `thumbnail` / `woriginal`，这些档位本身就是可用地址，但 CDN 未必生成
+ * 对应的 `bmiddle` 派生图，强行改写会得到 403/404 的空白图。
+ *
+ * 动图（.gif）保持原档位，避免降档后丢失动画质量；非微博 CDN 图片原样返回。
  */
 private fun gridDisplayUrl(rawUrl: String): String {
     if (rawUrl.contains(".gif", ignoreCase = true)) return rawUrl
+    if (!rawUrl.canDowngradeToWeiboThumbnail) return rawUrl
     return rawUrl.withWeiboImageSize(WeiboImageSize.THUMBNAIL) ?: rawUrl
 }
 

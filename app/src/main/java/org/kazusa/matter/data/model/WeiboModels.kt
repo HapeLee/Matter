@@ -105,7 +105,10 @@ data class WeiboStatusDto(
         picIds.forEach { add(weiboImageUrlFromId(it, WeiboImageSize.LARGE)) }
         // `pic_infos` 是 picId -> 各档位详情的映射；只补前两组都没覆盖到的图，保持服务端顺序
         picInfos.values.forEach { info ->
-            add(info.original?.url ?: info.large?.url ?: info.bmiddle?.url ?: info.thumbnail?.url)
+            add(
+                info.original?.url ?: info.woriginal?.url ?: info.largest?.url
+                    ?: info.large?.url ?: info.bmiddle?.url ?: info.thumbnail?.url
+            )
         }
         add(originalPic ?: bmiddlePic ?: thumbnailPic)
 
@@ -295,11 +298,14 @@ private fun WeiboMixMediaItemDto.toStatusMediaItem(hostMid: String): StatusMedia
         "pic" -> {
             val picId = data?.picId?.takeIf { it.isNotBlank() } ?: id?.takeIf { it.isNotBlank() }
             val rawUrl = data?.large?.url
+                ?: data?.largest?.url
+                ?: data?.woriginal?.url
                 ?: data?.bmiddle?.url
                 ?: data?.original?.url
                 ?: picId?.let { weiboImageUrlFromId(it, WeiboImageSize.LARGE) }
             rawUrl
-                ?.let { it.withWeiboImageSize(WeiboImageSize.LARGE) ?: it }
+                // 只对标准大图档做档位切换；woriginal / orj360 等地址可能没有 large 派生图
+                .let { url -> if (url.isStandardWeiboLargeTier) url?.withWeiboImageSize(WeiboImageSize.LARGE) ?: url else url }
                 ?.takeIf { it.isNotBlank() }
                 ?.let { StatusMediaItem.Picture(it) }
         }
@@ -374,6 +380,9 @@ data class WeiboPicInfoDto(
     val thumbnail: WeiboPicDetailDto? = null,
     val bmiddle: WeiboPicDetailDto? = null,
     val large: WeiboPicDetailDto? = null,
+    /** 部分端（尤其评论楼中楼）只下发 `largest` / `woriginal`，没有 `large`。 */
+    val largest: WeiboPicDetailDto? = null,
+    val woriginal: WeiboPicDetailDto? = null,
     val original: WeiboPicDetailDto? = null,
     @SerialName("video") val video: String? = null,
     @SerialName("video_url") val videoUrl: String? = null
@@ -524,6 +533,8 @@ data class WeiboMixMediaDataDto(
     val thumbnail: WeiboPicDetailDto? = null,
     val bmiddle: WeiboPicDetailDto? = null,
     val large: WeiboPicDetailDto? = null,
+    val largest: WeiboPicDetailDto? = null,
+    val woriginal: WeiboPicDetailDto? = null,
     val original: WeiboPicDetailDto? = null,
     val type: String? = null,
     val video: String? = null,
@@ -1428,14 +1439,18 @@ data class WeiboCommentDto(
             picInfos[picId]?.bestDisplayUrl() ?: weiboImageUrlFromId(picId, WeiboImageSize.LARGE)
         }
         val fromPicFields = (listOfNotNull(pic) + pics)
-            .distinctBy { it.pid ?: it.large?.url ?: it.url ?: it }
+            .distinctBy {
+                it.pid ?: it.large?.url ?: it.largest?.url ?: it.woriginal?.url ?: it.url ?: it
+            }
             .mapNotNull { it.bestDisplayUrl() }
         when {
             fromIds.isNotEmpty() -> fromIds
             fromPicFields.isNotEmpty() -> fromPicFields
             picUrls.isNotEmpty() -> picUrls.mapNotNull { pic ->
+                // 旧字段给什么档位就用什么档位：低档地址未必有 large 派生图，
+                // 强行改写会构造出不存在的 URL（CDN 返回 403/404，图片空白）。
                 (pic.originalPic ?: pic.bmiddlePic ?: pic.thumbnailPic)
-                    ?.withWeiboImageSize(WeiboImageSize.LARGE)
+                    ?.takeIf { it.isNotBlank() }
             }
             picInfos.isNotEmpty() -> picInfos.values.mapNotNull { it.bestDisplayUrl() }
             else -> emptyList()
@@ -1443,10 +1458,16 @@ data class WeiboCommentDto(
     }
 }
 
-/** 评论/正文图片统一取一档足够清晰的展示地址，真正加载时会再降到缩略图。 */
+/**
+ * 评论/正文图片统一取服务端实际下发的一档地址，不再强行改写档位。
+ *
+ * 评论楼中楼常只给 `orj360` / `woriginal` / `thumbnail`，这些地址是 CDN 保证可用的；
+ * 若把它们改写成 `large`，可能得到一个未生成的档位并返回 403/404。
+ */
 private fun WeiboPicInfoDto.bestDisplayUrl(): String? {
-    val url = large?.url ?: bmiddle?.url ?: original?.url ?: thumbnail?.url
-    return url?.withWeiboImageSize(WeiboImageSize.LARGE)
+    val url = large?.url ?: largest?.url ?: woriginal?.url
+        ?: bmiddle?.url ?: original?.url ?: thumbnail?.url
+    return url?.takeIf { it.isNotBlank() }
 }
 
 /**
@@ -1460,15 +1481,19 @@ data class WeiboCommentPicDto(
     val pid: String? = null,
     val url: String? = null,
     val large: WeiboPicDetailDto? = null,
+    val largest: WeiboPicDetailDto? = null,
+    val woriginal: WeiboPicDetailDto? = null,
     val bmiddle: WeiboPicDetailDto? = null,
     val original: WeiboPicDetailDto? = null
 )
 
 private fun WeiboCommentPicDto.bestDisplayUrl(): String? {
-    val url = large?.url ?: url ?: bmiddle?.url ?: original?.url
+    // 优先用服务端明确下发的档位；最后才回到自带的 url（通常已是可用的 orj360）。
+    val url = large?.url ?: largest?.url ?: woriginal?.url
+        ?: bmiddle?.url ?: original?.url ?: this.url
     // 无效项的 url 里带着未替换的参数（如 `&690`），真实图片地址不会出现裸 `&`
     if (url.isNullOrBlank() || url.contains("&")) return null
-    return url.withWeiboImageSize(WeiboImageSize.LARGE)
+    return url
 }
 
 // 关注 / 粉丝列表一页（移动端 container 接口）

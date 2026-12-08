@@ -239,7 +239,8 @@ val present by remember(morphState) { derivedStateOf { morphState?.isPresent == 
 - `animateContentSize` 挂在 LazyColumn 上：首屏到达、切页签、翻页、展开楼中楼……任何内容尺寸变化都会启动多轮 measure 动画，并且和 LazyColumn 自身的滚动测量互相干扰。淡入效果已经有 `contentFade`，这个动画是纯额外开销。
 - `SelectionContainer` 每行一个（`PostDetailScreen.kt:1480`），评论区滚动时是持续成本。
 
-**修复**：删掉列表级 `animateContentSize()`；评论行的文本选择改为"长按进入选择模式"再挂 `SelectionContainer`。
+**修复**：删掉列表级 `animateContentSize()`；评论正文恢复文本选择（`LazyColumn` 只组合可见行，
+成本被可视范围限制），自有评论的删除长按移到头部信息区。
 
 ### P1-4 每行重组的固定开销
 
@@ -422,11 +423,12 @@ loadComments(resolvedId)
 - `WeiboPostCard`：主正文、转发原文两处改用 `CardTextSelection`。
 - `MainTabsScreen`：在分页的 `CompositionLocalProvider` 里对信息流页下发 `false` —— 一屏十几张卡片
   不再各自拥有一份选区注册器、`DisposableEffect` 订阅与手势节点。
-- `PostDetailScreen`：评论正文不再挂 `SelectionContainer`（评论列表是这一页最大的列表）；
-  主正文 / 转发原文的选区能力保留。
+- `PostDetailScreen`：评论正文恢复 `SelectionContainer`（长按选词复制是用户明确需要的行为）；
+  评论列表是 `LazyColumn`，只有可见行才创建选区注册器与手势节点，成本被可视范围限制。
+  自有评论的「长按删除」移到头部信息区，避免与正文的文本选择手势抢同一个长按。
 
-> 交互变化：信息流卡片与评论正文不再支持长按选词复制；正文页正文仍可复制。
-> 若要恢复，删掉 `MainTabsScreen` 里那行 `provides false` 即可（其他页面本来就是默认开启）。
+> 交互变化：信息流卡片仍不支持长按选词复制；正文页正文与评论正文支持。
+> 若要恢复信息流卡片，删掉 `MainTabsScreen` 里那行 `provides false` 即可（其他页面本来就是默认开启）。
 
 ### 8. 顶栏槽位可跳过重组
 

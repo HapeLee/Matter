@@ -1697,7 +1697,7 @@ class WeiboApiService(
      * 获取微博评论。
      *
      * 端点: `https://weibo.com/ajax/statuses/buildComments`（网页详情页的评论列表），
-     * `flow=1` 热门 / `flow=0` 时间序；翻页用服务端下发的 `max_id` 评论游标，
+     * `flow=0` 热门 / `flow=1` 时间序；翻页用服务端下发的 `max_id` 评论游标，
      * [page] 仅为兼容调用方保留，不参与请求。
      */
     suspend fun getComments(
@@ -1721,7 +1721,7 @@ class WeiboApiService(
                 parameter("is_show_bulletin", 2)
                 parameter("is_mix", 0)
                 parameter("fetch_level", 0)
-                parameter("flow", if (sortByHot) 1 else 0)
+                parameter("flow", if (sortByHot) 0 else 1)
                 parameter("count", 20)
                 maxId?.takeIf { it > 0 }?.let { parameter("max_id", it) }
             }

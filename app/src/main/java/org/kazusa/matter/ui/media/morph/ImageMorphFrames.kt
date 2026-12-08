@@ -11,6 +11,7 @@ import androidx.compose.ui.platform.LocalContext
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import org.kazusa.matter.data.model.WeiboImageSize
+import org.kazusa.matter.data.model.canDowngradeToWeiboThumbnail
 import org.kazusa.matter.data.model.withWeiboImageSize
 
 val MORPH_SETTLE_SPEC = spring<Float>(
@@ -63,8 +64,15 @@ fun rememberStableImageRequest(
  *   保证飞行动画起始帧即有画面，杜绝原图未就绪导致的“动画丢失”。
  */
 fun String.morphThumbnailUrl(): String =
-    if (contains(".gif", ignoreCase = true)) this
-    else withWeiboImageSize(WeiboImageSize.THUMBNAIL) ?: this
+    if (contains(".gif", ignoreCase = true)) {
+        this
+    } else if (canDowngradeToWeiboThumbnail) {
+        withWeiboImageSize(WeiboImageSize.THUMBNAIL) ?: this
+    } else {
+        // 评论楼中楼常见 orj360 / thumbnail / woriginal：保持服务端下发的可用档位，
+        // 改写为 bmiddle 可能命中未生成的派生图。
+        this
+    }
 
 /**
  * 参考 legado-with-MD3 经典形变纯几何计算：

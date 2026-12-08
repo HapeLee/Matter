@@ -1350,7 +1350,7 @@ internal fun CommentRow(
     likeEnabled: Boolean = true,
     /** 整行点击打开回复；头像、昵称、图片和点赞保留各自点击行为。 */
     onClick: () -> Unit = {},
-    /** 非空时整行支持长按（自己的评论删除入口）；正文区的长按仍由文本选择消费。 */
+    /** 非空时头部信息区支持长按（自己的评论删除入口）；正文长按留给文本选择。 */
     onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -1388,14 +1388,8 @@ internal fun CommentRow(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            // 空 onClick 也保留 clickable：整行按下时有水波纹反馈（内部头像/昵称/点赞等会各自消费点击）
-            .then(
-                if (onLongClick != null) {
-                    Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
-                } else {
-                    Modifier.clickable(onClick = onClick)
-                }
-            )
+            // 整行点击进入回复；长按删除只挂在头部信息区，避免和正文的文本选择手势冲突
+            .clickable(onClick = onClick)
             .padding(horizontal = if (isReply) 10.dp else 16.dp, vertical = if (isReply) 8.dp else 12.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1421,7 +1415,17 @@ internal fun CommentRow(
 
             Spacer(modifier = Modifier.width(8.dp))
 
-            Column(modifier = Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .then(
+                        if (onLongClick != null) {
+                            Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
+                        } else {
+                            Modifier
+                        }
+                    )
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1524,15 +1528,17 @@ internal fun CommentRow(
             }
 
             if (commentFormatted.annotatedString.isNotEmpty()) {
-                // 评论正文不挂 SelectionContainer：一条评论一份选区注册器 + 手势节点，
-                // 而评论列表是这一页最长的列表，逐行挂载是纯固定开销。
-                // 正文区（主正文 / 转发原文）仍然保留长按选词复制。
-                Text(
-                    text = commentFormatted.annotatedString,
-                    inlineContent = commentFormatted.inlineContent,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+                // 评论正文恢复长按选词复制（用户明确需要）。评论列表本身是 LazyColumn，
+                // 只有可见行才会创建选区注册器与手势节点，成本被可视范围限制；
+                // 长按删除已移到头部信息区，二者不再抢同一个长按手势。
+                SelectionContainer {
+                    Text(
+                        text = commentFormatted.annotatedString,
+                        inlineContent = commentFormatted.inlineContent,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
             }
 
             val commentImages = comment.imageUrls
